@@ -122,6 +122,16 @@ db_initialization_error = None
 if not SUPABASE_URL or not SUPABASE_KEY:
     db_initialization_error = "SUPABASE_URL and SUPABASE_KEY environment variables are missing. Please add them in the Vercel Project Settings."
 
+# Shared HTTP session: reuses TCP/TLS connections to Supabase (keep-alive) instead of
+# opening a brand-new HTTPS connection per query (~100-300ms saved per call).
+class _TimeoutSession(requests.Session):
+    def request(self, *args, **kwargs):
+        kwargs.setdefault("timeout", (3.05, 10))
+        return super().request(*args, **kwargs)
+
+_http = _TimeoutSession()
+_http.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=16))
+
 def get_supabase_headers():
     return {
         "apikey": SUPABASE_KEY,
@@ -139,7 +149,7 @@ def init_db():
     # Check connection to Supabase REST endpoint
     url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/config?limit=1"
     try:
-        r = requests.get(url, headers=get_supabase_headers())
+        r = _http.get(url, headers=get_supabase_headers())
         if r.status_code == 200:
             logger.info("Connected to Supabase config table successfully.")
         elif r.status_code == 404:
@@ -244,6 +254,11 @@ def _refresh_config_cache_if_needed():
             _config_cache = all_cfgs
             _cache_timestamp = now
 
+def warm_config_cache():
+    """Loads the config cache if it is cold/expired (so later get_config calls are memory-only)."""
+    if not db_initialization_error:
+        _refresh_config_cache_if_needed()
+
 def get_config(key, default=None):
     if not db_initialization_error:
         _refresh_config_cache_if_needed()
@@ -284,15 +299,15 @@ def set_config(key, value):
     # Check if already exists to do PATCH (Update) or POST (Insert)
     exist_url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/config?key=eq.{quote(str(key))}&select=key"
     try:
-        r_exist = requests.get(exist_url, headers=get_supabase_headers())
+        r_exist = _http.get(exist_url, headers=get_supabase_headers())
         if r_exist.status_code == 200 and r_exist.json():
             # Update
             url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/config?key=eq.{quote(str(key))}"
-            requests.patch(url, json={"value": val_for_db}, headers=get_supabase_headers())
+            _http.patch(url, json={"value": val_for_db}, headers=get_supabase_headers())
         else:
             # Insert
             url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/config"
-            requests.post(url, json={"key": key, "value": val_for_db}, headers=get_supabase_headers())
+            _http.post(url, json={"key": key, "value": val_for_db}, headers=get_supabase_headers())
     except Exception as e:
         logger.error(f"Supabase set_config error: {e}")
 
@@ -301,7 +316,7 @@ def get_all_configs():
         return {}
     url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/config?select=key,value"
     try:
-        r = requests.get(url, headers=get_supabase_headers())
+        r = _http.get(url, headers=get_supabase_headers())
         if r.status_code == 200:
             res = {}
             for row in r.json():
@@ -322,7 +337,7 @@ def is_transaction_processed(trans_no):
         return False
     url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/processed_transactions?trans_no=eq.{quote(str(trans_no))}&select=trans_no"
     try:
-        r = requests.get(url, headers=get_supabase_headers())
+        r = _http.get(url, headers=get_supabase_headers())
         if r.status_code == 200:
             return len(r.json()) > 0
     except Exception as e:
@@ -340,7 +355,7 @@ def add_processed_transaction(trans_no, amount, details, date):
         "date": date
     }
     try:
-        r = requests.post(url, json=payload, headers=get_supabase_headers())
+        r = _http.post(url, json=payload, headers=get_supabase_headers())
         return r.status_code in [200, 201]
     except Exception as e:
         logger.error(f"Supabase add_processed_transaction error: {e}")
@@ -351,7 +366,7 @@ def get_recent_processed_transactions(limit=20):
         return []
     url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/processed_transactions?order=processed_at.desc&limit={limit}"
     try:
-        r = requests.get(url, headers=get_supabase_headers())
+        r = _http.get(url, headers=get_supabase_headers())
         if r.status_code == 200:
             return r.json()
     except Exception as e:
@@ -373,7 +388,7 @@ def add_pending_payment(payment_id, reference_id, amount, content, callback_url=
         "status": "pending"
     }
     try:
-        r = requests.post(url, json=payload, headers=get_supabase_headers())
+        r = _http.post(url, json=payload, headers=get_supabase_headers())
         if r.status_code not in [200, 201]:
             logger.error(f"Supabase add_pending_payment error: HTTP {r.status_code} - {r.text}")
     except Exception as e:
@@ -384,7 +399,7 @@ def get_pending_payments(limit=50):
         return []
     url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/pending_payments?order=created_at.desc&limit={limit}"
     try:
-        r = requests.get(url, headers=get_supabase_headers())
+        r = _http.get(url, headers=get_supabase_headers())
         if r.status_code == 200:
             return r.json()
     except Exception as e:
@@ -396,7 +411,7 @@ def update_pending_payment_status(payment_id, status):
         return
     url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/pending_payments?id=eq.{quote(str(payment_id))}"
     try:
-        requests.patch(url, json={"status": status}, headers=get_supabase_headers())
+        _http.patch(url, json={"status": status}, headers=get_supabase_headers())
     except Exception as e:
         logger.error(f"Supabase update_pending_payment_status error: {e}")
 
@@ -405,7 +420,7 @@ def get_pending_payment_status(reference_id):
         return None
     url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/pending_payments?reference_id=eq.{quote(str(reference_id))}&select=status&order=created_at.desc&limit=1"
     try:
-        r = requests.get(url, headers=get_supabase_headers())
+        r = _http.get(url, headers=get_supabase_headers())
         if r.status_code == 200:
             data = r.json()
             if data:
@@ -419,7 +434,7 @@ def get_pending_payment_by_ref(reference_id):
         return None
     url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/pending_payments?reference_id=eq.{quote(str(reference_id))}&order=created_at.desc&limit=1"
     try:
-        r = requests.get(url, headers=get_supabase_headers())
+        r = _http.get(url, headers=get_supabase_headers())
         if r.status_code == 200:
             data = r.json()
             if data:
@@ -433,7 +448,7 @@ def delete_pending_payment(payment_id):
         return
     url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/pending_payments?id=eq.{quote(str(payment_id))}"
     try:
-        requests.delete(url, headers=get_supabase_headers())
+        _http.delete(url, headers=get_supabase_headers())
     except Exception as e:
         logger.error(f"Supabase delete_pending_payment error: {e}")
 
@@ -442,6 +457,6 @@ def delete_all_pending_payments():
         return
     url = f"{SUPABASE_URL.rstrip('/')}/rest/v1/pending_payments?status=eq.pending"
     try:
-        requests.delete(url, headers=get_supabase_headers())
+        _http.delete(url, headers=get_supabase_headers())
     except Exception as e:
         logger.error(f"Supabase delete_all_pending_payments error: {e}")

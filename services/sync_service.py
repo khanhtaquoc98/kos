@@ -238,7 +238,13 @@ async def perform_transaction_check(force: bool = False) -> int:
     # Ensure Gmail Watch PubSub is active & up-to-date with configured labels FIRST
     asyncio.create_task(ensure_gmail_watch_active())
 
-    pending = [p for p in gateway_db.get_pending_payments() if isinstance(p, dict) and p.get("status") == "pending"]
+    # Run blocking DB calls in a worker thread so the event loop (and the HTTP
+    # response of the request that scheduled this check) is not held up.
+    all_pending, _ = await asyncio.gather(
+        asyncio.to_thread(gateway_db.get_pending_payments),
+        asyncio.to_thread(gateway_db.warm_config_cache),
+    )
+    pending = [p for p in all_pending if isinstance(p, dict) and p.get("status") == "pending"]
     processed_count = 0
 
     # ---------------- 1. EMAIL BANK NOTIFICATION SCAN ----------------
@@ -297,7 +303,7 @@ async def perform_transaction_check(force: bool = False) -> int:
                         continue
 
                     # Check if processed
-                    if gateway_db.is_transaction_processed(trans_no):
+                    if await asyncio.to_thread(gateway_db.is_transaction_processed, trans_no):
                         continue
 
                     matched = False
@@ -336,7 +342,8 @@ async def perform_transaction_check(force: bool = False) -> int:
                             details_text = f"Email ({em.get('from', '')}): {parsed.get('content') or em.get('subject', '')}"
                             txn_date = parsed.get("date") or em.get("date", "")
 
-                            success = gateway_db.add_processed_transaction(
+                            success = await asyncio.to_thread(
+                                gateway_db.add_processed_transaction,
                                 trans_no=trans_no,
                                 amount=credit_amount,
                                 details=details_text,
@@ -346,7 +353,7 @@ async def perform_transaction_check(force: bool = False) -> int:
                             if success:
                                 pay_id = pay.get('id')
                                 if pay_id:
-                                    gateway_db.update_pending_payment_status(pay_id, 'completed')
+                                    await asyncio.to_thread(gateway_db.update_pending_payment_status, pay_id, 'completed')
                                 class DummyTxn:
                                     creditAmount = str(credit_amount)
                                     refNo = trans_no
@@ -363,7 +370,8 @@ async def perform_transaction_check(force: bool = False) -> int:
                     # If email contains bank transaction but no order matched, send Telegram alert & record transaction
                     if not matched:
                         txn_date = parsed.get("date") or em.get("date", "")
-                        gateway_db.add_processed_transaction(
+                        await asyncio.to_thread(
+                            gateway_db.add_processed_transaction,
                             trans_no=trans_no,
                             amount=credit_amount,
                             details=f"Unmatched Email ({em.get('from', '')}): {parsed.get('content') or em.get('subject', '')}",

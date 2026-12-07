@@ -110,8 +110,12 @@ async def checkout_get(
         
     content = content.upper().strip()
     
-    # Check if this pending payment already exists in database
-    existing_status = gateway_db.get_pending_payment_status(final_order_id)
+    # Check order status and warm the config cache in parallel, off the event loop
+    # (gateway_db uses blocking HTTP calls).
+    existing_status, _ = await asyncio.gather(
+        asyncio.to_thread(gateway_db.get_pending_payment_status, final_order_id),
+        asyncio.to_thread(gateway_db.warm_config_cache),
+    )
     if existing_status in ['completed', 'success']:
         target_cb = callback or gateway_db.get_config("default_callback_url", "")
         if target_cb:
@@ -126,7 +130,8 @@ async def checkout_get(
     if not existing_status:
         payment_id = str(uuid.uuid4())
         try:
-            gateway_db.add_pending_payment(
+            await asyncio.to_thread(
+                gateway_db.add_pending_payment,
                 payment_id=payment_id,
                 reference_id=final_order_id,
                 amount=amount,

@@ -41,10 +41,14 @@ async def create_payment_order(req: CreatePaymentRequest, request: Request):
     content = req.content.upper().strip()
     payment_id = str(uuid.uuid4())
     
-    # Check if existing order in database
-    existing = gateway_db.get_pending_payment_by_ref(order_ref)
+    # Check existing order + warm config cache in parallel, off the event loop
+    existing, _ = await asyncio.gather(
+        asyncio.to_thread(gateway_db.get_pending_payment_by_ref, order_ref),
+        asyncio.to_thread(gateway_db.warm_config_cache),
+    )
     if not existing or existing.get("status") != "pending":
-        gateway_db.add_pending_payment(
+        await asyncio.to_thread(
+            gateway_db.add_pending_payment,
             payment_id=payment_id,
             reference_id=order_ref,
             amount=req.amount,
