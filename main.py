@@ -73,6 +73,15 @@ static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 if os.path.exists(static_dir):
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
+@app.get("/api/ping", include_in_schema=False)
+async def ping_route():
+    """Warm-up endpoint: wakes the function and preloads the config cache
+    so the next /checkout request is served from memory."""
+    import asyncio
+    from fastapi import Response
+    await asyncio.to_thread(gateway_db.warm_config_cache)
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon_route():
     fav_path = os.path.join(static_dir, "favicon.ico")

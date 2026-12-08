@@ -193,22 +193,23 @@ def init_db():
             "email_parser_regex_trans_no": r"(?:Mã giao dịch|Mã GD|Số FT|Ref No|So FT|Số HĐ)[:\s]*([A-Z0-9\.\-]+)",
             "email_parser_regex_date": r"(?:Thời gian|Ngày giao dịch|Ngày GD)[:\s]*([\d\/\:\s\-]+)"
         }
+        # Cold-start path: load all configs in ONE request, then only write keys
+        # that are really missing/changed (previously this did several sequential
+        # Supabase round-trips on every cold start, delaying the first request).
+        _refresh_config_cache_if_needed()
         for key, val in default_configs.items():
-            if get_config(key) is None:
+            if key not in _config_cache:
                 set_config(key, val)
-        
+
         # Always synchronize ADMIN_PASSWORD and Google Client ID/Secret if explicitly set in environment
-        env_admin_pass = os.environ.get("ADMIN_PASSWORD")
-        if env_admin_pass:
-            set_config("admin_password", env_admin_pass)
-            
-        env_client_id = os.environ.get("GMAIL_CLIENT_ID") or os.environ.get("GOOGLE_CLIENT_ID")
-        if env_client_id:
-            set_config("gmail_client_id", env_client_id)
-            
-        env_client_secret = os.environ.get("GMAIL_CLIENT_SECRET") or os.environ.get("GOOGLE_CLIENT_SECRET")
-        if env_client_secret:
-            set_config("gmail_client_secret", env_client_secret)
+        env_sync = {
+            "admin_password": os.environ.get("ADMIN_PASSWORD"),
+            "gmail_client_id": os.environ.get("GMAIL_CLIENT_ID") or os.environ.get("GOOGLE_CLIENT_ID"),
+            "gmail_client_secret": os.environ.get("GMAIL_CLIENT_SECRET") or os.environ.get("GOOGLE_CLIENT_SECRET"),
+        }
+        for key, env_val in env_sync.items():
+            if env_val and _config_cache.get(key) != env_val:
+                set_config(key, env_val)
     except Exception as e:
         db_initialization_error = f"Error populating default configurations: {e}"
 
