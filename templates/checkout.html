@@ -716,11 +716,9 @@
     <div class="container">
         <!-- Header -->
         <div class="header">
-            <a href="/" style="display: flex; align-items: center; text-decoration: none;">
+            <a href="/" style="display: flex; align-items: center; justify-content: center; text-decoration: none;">
                 <div class="logo-container">
-                    <img src="/static/logo.png" alt="KOS Logo" style="width: 34px; height: 34px; border-radius: 9px; object-fit: cover; box-shadow: 0 2px 8px rgba(0,0,0,0.15);" onerror="this.src='/static/favicon.png'">
-                    <span class="logo-badge">VietQR</span>
-                    <span class="logo-text">KOS</span>
+                    <img src="/static/logo.png" alt="KOS Logo" style="width: 48px; height: 48px; border-radius: 9px; object-fit: cover; box-shadow: 0 2px 8px rgba(0,0,0,0.15);" onerror="this.src='/static/favicon.png'">
                 </div>
             </a>
         </div>
@@ -815,20 +813,6 @@
                     <div class="info-row">
                         <span class="info-lbl">Chủ tài khoản</span>
                         <span class="info-val" id="val-name">{{ account_name or 'Chưa cấu hình' }}</span>
-                    </div>
-                    <div class="info-row">
-                        <span class="info-lbl">Số tài khoản</span>
-                        <div class="info-val-container">
-                            <span class="info-val" id="val-account">{{ account_number }}</span>
-                            <button class="copy-btn" onclick="copyText('val-account', 'Số tài khoản')">
-                                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24"
-                                    fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"
-                                    stroke-linejoin="round">
-                                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                                </svg>
-                            </button>
-                        </div>
                     </div>
                     <div class="info-row">
                         <span class="info-lbl">Số tiền</span>
@@ -946,8 +930,10 @@
 
             // Construct and display VietQR compact image
             const encodedContent = encodeURIComponent(content);
-            const qrUrl = `https://img.vietqr.io/image/${bankCode}-${accountNo}-compact.png?amount=${amount}&addInfo=${encodedContent}`;
-            document.getElementById("vietqr-image").src = qrUrl;
+            const qrUrl = `https://img.vietqr.io/image/${bankCode}-${accountNo}-compact.svg?amount=${amount}&addInfo=${encodedContent}`;
+            const qrImgEl = document.getElementById("vietqr-image");
+            qrImgEl.addEventListener("load", () => { getQRPngBlob().catch(() => {}); }, { once: true });
+            qrImgEl.src = qrUrl;
 
             // Start countdown timer
             startTimer();
@@ -1028,19 +1014,34 @@
         }
 
         // Helper to get PNG Blob of QR Code
-        async function getQRPngBlob() {
+        // img.vietqr.io now serves SVG (the .png URL 301-redirects to .svg), so we
+        // always rasterize to a real PNG via canvas before copying/downloading.
+        let _qrPngBlobPromise = null;
+        function getQRPngBlob() {
             const qrImg = document.getElementById("vietqr-image");
-            if (!qrImg || !qrImg.src) throw new Error("Chưa có hình QR");
-
-            try {
-                const res = await fetch(qrImg.src, { mode: 'cors' });
-                if (!res.ok) throw new Error("Fetch QR status: " + res.status);
-                const rawBlob = await res.blob();
-                return new Blob([rawBlob], { type: 'image/png' });
-            } catch (err) {
-                console.warn("Direct QR fetch failed, using canvas fallback...", err);
-                return await renderImageToBlob(qrImg.src);
+            if (!qrImg || !qrImg.src) return Promise.reject(new Error("Chưa có hình QR"));
+            if (!_qrPngBlobPromise) {
+                _qrPngBlobPromise = (async () => {
+                    let src = qrImg.src;
+                    let objectUrl = null;
+                    try {
+                        const res = await fetch(src, { mode: 'cors' });
+                        if (res.ok) {
+                            objectUrl = URL.createObjectURL(await res.blob());
+                            src = objectUrl;
+                        }
+                    } catch (err) {
+                        console.warn("Direct QR fetch failed, loading image cross-origin...", err);
+                    }
+                    try {
+                        return await renderImageToBlob(src);
+                    } finally {
+                        if (objectUrl) URL.revokeObjectURL(objectUrl);
+                    }
+                })();
+                _qrPngBlobPromise.catch(() => { _qrPngBlobPromise = null; });
             }
+            return _qrPngBlobPromise;
         }
 
         function renderImageToBlob(src) {
@@ -1048,13 +1049,16 @@
                 const img = new Image();
                 img.crossOrigin = "anonymous";
                 img.onload = () => {
+                    const baseW = img.naturalWidth || 300;
+                    const baseH = img.naturalHeight || baseW;
+                    const scale = Math.max(1, Math.ceil(800 / baseW));
                     const canvas = document.createElement("canvas");
-                    canvas.width = img.naturalWidth || 300;
-                    canvas.height = img.naturalHeight || 300;
+                    canvas.width = baseW * scale;
+                    canvas.height = baseH * scale;
                     const ctx = canvas.getContext("2d");
                     ctx.fillStyle = "#ffffff";
                     ctx.fillRect(0, 0, canvas.width, canvas.height);
-                    ctx.drawImage(img, 0, 0);
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
                     canvas.toBlob((blob) => {
                         if (blob) resolve(blob);
                         else reject(new Error("Canvas toBlob failed"));
@@ -1076,9 +1080,10 @@
                     return;
                 }
 
-                const blob = await getQRPngBlob();
+                // Pass a Promise (not an awaited blob) so the write stays inside the
+                // click gesture — Safari/iOS rejects clipboard writes after an await.
                 await navigator.clipboard.write([
-                    new ClipboardItem({ 'image/png': blob })
+                    new ClipboardItem({ 'image/png': getQRPngBlob() })
                 ]);
 
                 btn.classList.add("success");
@@ -1106,7 +1111,7 @@
 
                 const a = document.createElement("a");
                 a.href = objectUrl;
-                const fileName = `VietQR_${bankCode}_${accountNo}_${orderCode || orderId || 'payment'}.png`;
+                const fileName = `QR_${orderCode || orderId || 'payment'}.png`;
                 a.download = fileName;
                 document.body.appendChild(a);
                 a.click();
